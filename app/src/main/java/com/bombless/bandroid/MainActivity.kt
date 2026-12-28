@@ -3,7 +3,6 @@ package com.bombless.bandroid
 import android.app.Application
 import android.content.Context
 import android.graphics.BitmapFactory
-import android.graphics.Bitmap
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,8 +10,6 @@ import android.util.Base64
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -42,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,12 +55,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
@@ -101,20 +97,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     var status by mutableStateOf("未连接")
     var address by mutableStateOf("")
     var title by mutableStateOf("")
-    var frame by mutableStateOf<android.graphics.Bitmap?>(null)
+    var frame by mutableStateOf<RemoteFrame?>(null)
+    var useHtml by mutableStateOf(preferences.getBoolean("html", false))
     var connected by mutableStateOf(false)
     private val client = OkHttpClient()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var socket: WebSocket? = null
+    @Volatile private var socket: WebSocket? = null
 
     fun connect(scope: kotlinx.coroutines.CoroutineScope) {
+        val htmlRequested = useHtml
         scope.launch(Dispatchers.IO) {
             try {
                 val endpoint = server.trim().trimEnd('/')
                 val selectedProfile = profile.trim()
                 if (endpoint.isEmpty()) error("服务端地址不能为空")
                 if (selectedProfile.isEmpty()) error("Profile 不能为空")
-                preferences.edit().putString("server", endpoint).putString("token", token).putString("profile", selectedProfile).apply()
+                preferences.edit().putString("server", endpoint).putString("token", token).putString("profile", selectedProfile).putBoolean("html", htmlRequested).apply()
                 withContext(Dispatchers.Main) { status = "正在连接…" }
                 val body = JSONObject().put("userId", selectedProfile).put("sessionId", "${selectedProfile}-main".replace(Regex("[^a-zA-Z0-9_-]"), "-")).toString()
                 val response = URL("$endpoint/v1/sessions").openConnection() as HttpURLConnection
@@ -127,25 +125,47 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 withContext(Dispatchers.Main) { address = session.optString("url"); status = "正在打开 WebSocket…" }
                 socket?.close(1000, "reconnect")
                 val wsUrl = "${endpoint.replaceFirst(Regex("^http"), "ws")}/ws?sessionId=${java.net.URLEncoder.encode(id, "UTF-8")}&token=${java.net.URLEncoder.encode(token, "UTF-8")}"
-                val request = Request.Builder().url(wsUrl).build()
+                val request = Request.Builder().url(wsUrl + if (htmlRequested) "&render=html" else "&render=jpeg").build()
                 socket = client.newWebSocket(request, object : WebSocketListener() {
-                    override fun onOpen(webSocket: WebSocket, response: Response) { mainHandler.post { connected = true; status = "已连接" } }
-                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { mainHandler.post { connected = false; status = "连接已断开" } }
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { mainHandler.post { connected = false; status = t.message ?: "连接失败" } }
-                    override fun onMessage(webSocket: WebSocket, text: String) { mainHandler.post { handleMessage(text) } }
+                    private fun post(webSocket: WebSocket, action: () -> Unit) {
+                        mainHandler.post { if (socket === webSocket) action() }
+                    }
+                    override fun onOpen(webSocket: WebSocket, response: Response) = post(webSocket) {
+                        frame = null
+                        connected = true
+                        status = "已连接"
+                    }
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = post(webSocket) { connected = false; status = "连接已断开" }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = post(webSocket) { connected = false; status = t.message ?: "连接失败" }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        val event = JSONObject(text)
+                        val next = when (event.optString("type")) {
+                            "html" -> if (htmlRequested) RemoteFrame.Html(event.getInt("width"), event.getInt("height"), event.getString("css"), event.getString("html")) else null
+                            "frame" -> {
+                                val bytes = Base64.decode(event.getString("data"), Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { RemoteFrame.Jpeg(it) }
+                            }
+                            else -> null
+                        }
+                        post(webSocket) {
+                            if (next != null) {
+                                frame = next
+                                status = when {
+                                    next is RemoteFrame.Html -> "已连接 · HTML + CSS"
+                                    htmlRequested -> "已连接 · JPEG（回退）"
+                                    else -> "已连接 · JPEG"
+                                }
+                            } else handleMessage(event)
+                        }
+                    }
                 })
             } catch (error: Throwable) { withContext(Dispatchers.Main) { connected = false; status = error.message ?: "连接失败" } }
         }
     }
 
-    private fun handleMessage(text: String) {
-        val event = JSONObject(text)
+    private fun handleMessage(event: JSONObject) {
         when (event.optString("type")) {
             "page" -> { address = event.optString("url", address); title = event.optString("title", "") }
-            "frame" -> {
-                val bytes = Base64.decode(event.getString("data"), Base64.DEFAULT)
-                frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            }
             "error" -> status = event.optString("message", "远程浏览器错误")
         }
     }
@@ -176,10 +196,11 @@ private fun BrowserScreen(vm: BrowserViewModel = viewModel()) {
                 Spacer(Modifier.width(4.dp)); IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "连接设置") }
             }
             Box(modifier = Modifier.weight(1f).fillMaxWidth().background(Color(0xFF090C11)), contentAlignment = Alignment.Center) {
-                vm.frame?.let { bitmap ->
-                    Image(bitmap = bitmap.asImageBitmap(), contentDescription = "远程页面", modifier = Modifier.fillMaxSize().onSizeChanged { imageSize = it }.pointerInput(imageSize, bitmap.width, bitmap.height) {
-                        detectTapGestures(onTap = { offset -> val point = remotePoint(offset, imageSize, bitmap); focusRequester.requestFocus(); vm.sendInput(JSONObject().put("type", "click").put("x", point.first).put("y", point.second).put("button", "left").put("clickCount", 1)) })
-                    }.pointerInput(imageSize, bitmap.width, bitmap.height) {
+                vm.frame?.let { frame ->
+                    RemotePage(frame)
+                    Box(modifier = Modifier.fillMaxSize().onSizeChanged { imageSize = it }.pointerInput(imageSize, frame.width, frame.height) {
+                        detectTapGestures(onTap = { offset -> val point = remotePoint(offset, imageSize, frame); focusRequester.requestFocus(); vm.sendInput(JSONObject().put("type", "click").put("x", point.first).put("y", point.second).put("button", "left").put("clickCount", 1)) })
+                    }.pointerInput(imageSize, frame.width, frame.height) {
                         var startPoint = Offset.Zero
                         var lastPoint = Offset.Zero
                         var dragMode = 0 // 1 is mouse drag, 2 is vertical scroll
@@ -195,32 +216,32 @@ private fun BrowserScreen(vm: BrowserViewModel = viewModel()) {
                                 if (dragMode == 0 && delta.getDistance() > 8f) {
                                     dragMode = if (kotlin.math.abs(delta.y) > kotlin.math.abs(delta.x)) 2 else 1
                                     if (dragMode == 1) {
-                                        val point = remotePoint(startPoint, imageSize, bitmap)
+                                        val point = remotePoint(startPoint, imageSize, frame)
                                         vm.sendInput(JSONObject().put("type", "mouseDown").put("x", point.first).put("y", point.second).put("button", "left"))
                                     }
                                 }
                                 if (dragMode == 2) {
                                     vm.sendInput(JSONObject().put("type", "wheel").put("deltaX", 0).put("deltaY", -dragAmount.y * 2f))
                                 } else if (dragMode == 1) {
-                                    val point = remotePoint(change.position, imageSize, bitmap)
+                                    val point = remotePoint(change.position, imageSize, frame)
                                     vm.sendInput(JSONObject().put("type", "mouseMove").put("x", point.first).put("y", point.second))
                                 }
                                 change.consume()
                             },
                             onDragEnd = {
                                 if (dragMode == 1) {
-                                    val point = remotePoint(lastPoint, imageSize, bitmap)
+                                    val point = remotePoint(lastPoint, imageSize, frame)
                                     vm.sendInput(JSONObject().put("type", "mouseUp").put("x", point.first).put("y", point.second).put("button", "left"))
                                 }
                             },
                             onDragCancel = {
                                 if (dragMode == 1) {
-                                    val point = remotePoint(lastPoint, imageSize, bitmap)
+                                    val point = remotePoint(lastPoint, imageSize, frame)
                                     vm.sendInput(JSONObject().put("type", "mouseUp").put("x", point.first).put("y", point.second).put("button", "left"))
                                 }
                             }
                         )
-                    }, contentScale = ContentScale.Fit)
+                    })
                 } ?: Text("连接后会显示远程浏览器页面", color = Color(0xFF8292A8))
                 BasicTextField(value = keyboardText, onValueChange = { new -> if (new.length > keyboardText.length) vm.sendInput(JSONObject().put("type", "type").put("text", new.removePrefix(keyboardText))); keyboardText = "" }, modifier = Modifier.size(1.dp).focusRequester(focusRequester).onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -242,16 +263,20 @@ private fun BrowserScreen(vm: BrowserViewModel = viewModel()) {
             Spacer(Modifier.height(8.dp)); OutlinedTextField(vm.server, { vm.server = it }, label = { Text("服务端地址") }, singleLine = true)
             OutlinedTextField(vm.token, { vm.token = it }, label = { Text("访问令牌") }, singleLine = true)
             OutlinedTextField(vm.profile, { vm.profile = it }, label = { Text("Profile") }, singleLine = true)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("HTML + CSS（实验）")
+                Switch(checked = vm.useHtml, onCheckedChange = { vm.useHtml = it })
+            }
         } }, confirmButton = { Button(onClick = { vm.connect(scope); showSettings = false }) { Text("连接") } }, dismissButton = { TextButton(onClick = { showSettings = false }) { Text("取消") } })
     }
 }
 
-private fun remotePoint(offset: Offset, size: IntSize, bitmap: Bitmap): Pair<Float, Float> {
+private fun remotePoint(offset: Offset, size: IntSize, frame: RemoteFrame): Pair<Float, Float> {
     if (size.width <= 0 || size.height <= 0) return offset.x to offset.y
-    val scale = min(size.width.toFloat() / bitmap.width, size.height.toFloat() / bitmap.height)
-    val left = (size.width - bitmap.width * scale) / 2f
-    val top = (size.height - bitmap.height * scale) / 2f
-    return ((offset.x - left) / scale).coerceIn(0f, bitmap.width.toFloat()) to ((offset.y - top) / scale).coerceIn(0f, bitmap.height.toFloat())
+    val scale = min(size.width.toFloat() / frame.width, size.height.toFloat() / frame.height)
+    val left = (size.width - frame.width * scale) / 2f
+    val top = (size.height - frame.height * scale) / 2f
+    return ((offset.x - left) / scale).coerceIn(0f, frame.width.toFloat()) to ((offset.y - top) / scale).coerceIn(0f, frame.height.toFloat())
 }
 
 private fun playwrightKeyName(event: AndroidKeyEvent): String = when (event.keyCode) {
